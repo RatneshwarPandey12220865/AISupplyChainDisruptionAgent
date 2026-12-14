@@ -1,33 +1,79 @@
-# AI Supply Chain Disruption Agent
+<div align="center">
 
-> **New to the app?** Read the plain-language **[User Guide](USER_GUIDE.md)**: what it does, what the AI does, how to sign in,
-> and a full worked example from alarm to approval. This README is for setup, configuration and deployment.
+# 🚢 AI Supply Chain Disruption Agent
 
-An event-driven, multi-agent system that ingests supply-chain telemetry, detects disruptions, quantifies
-their impact with Monte Carlo simulation, evaluates mitigations, and either **auto-executes** low-risk
-recovery plans or **halts for human approval**. Built with LangGraph and **DeepSeek** (through its
-OpenAI-compatible API).
+### Detects a supply-chain disruption, prices the risk with 10,000 Monte Carlo runs, picks a recovery plan, and either executes it or stops for a human
 
+**LangGraph multi-agent pipeline · DeepSeek · Monte Carlo risk simulation · RAG over supplier contracts · ERP write-back · human-in-the-loop approval**
+
+[![CI](https://github.com/RatneshwarPandey12220865/AISupplyChainDisruptionAgent/actions/workflows/ci.yml/badge.svg)](https://github.com/RatneshwarPandey12220865/AISupplyChainDisruptionAgent/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)
+![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph_%2B_interrupt%28%29-1C3C3C)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![Next.js](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white)
+![Postgres](https://img.shields.io/badge/Postgres-TimescaleDB_%2B_pgvector-4169E1?logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-Streams-DC382D?logo=redis&logoColor=white)
+![Tests](https://img.shields.io/badge/backend_tests-89-2EA44F)
+
+[User guide](USER_GUIDE.md) · [Highlights](#-highlights) · [Architecture](#-architecture) · [The agents](#the-agents) · [Run it locally](#run-it-locally-step-by-step)
+
+</div>
+
+---
+
+> **New to the app?** The plain-language **[User Guide](USER_GUIDE.md)** walks through what it does, what the AI does, how to sign in, and a full example from alarm to approval. This README covers setup, configuration and deployment.
+
+> **The problem.** When a vessel is rolled or a supplier goes down, planners have hours to decide whether to wait, expedite, switch suppliers or move stock, usually with a spreadsheet and a gut feeling. Fully automating that is risky; doing it by hand is slow.
+>
+> **The approach.** Deterministic code does everything that has a right answer (stockout windows, exposure, simulation, guardrails). The LLM triages, writes narratives and chooses among options that were already simulated. Small, safe plans run on their own; anything expensive, critical, VIP-affecting or uncertain pauses for a planner, durably.
+
+## ✨ Highlights
+
+| | |
+|---|---|
+| 🤖 **Seven-agent LangGraph pipeline** | Detection → impact → Monte Carlo → sourcing → guardrail → execution, with durable checkpoints (`PostgresSaver` / `SqliteSaver`) and `interrupt()` for approvals that survive restarts. |
+| 🎲 **Risk in numbers, not adjectives** | 10k simulations of demand and arrival delay give expected / P50 / P85 / P95 loss and P(loss); each mitigation is simulated with common random numbers so options are compared fairly. |
+| 🧠 **LLM where judgement helps, never where math decides** | The model can raise the rules engine's severity but never lower it; impact numbers are deterministic and the LLM only narrates them. |
+| 🛡️ **Fail-closed guardrails** | Auto-execute only if the plan is under the cost limit, touches no VIP orders, isn't critical, uses a reliable supplier and the agent is confident. Missing scores escalate instead of passing. Each rule has its own test. |
+| 📄 **RAG over contracts** | pgvector search over supplier contracts and SLAs feeds penalty clauses and lead-time terms into sourcing. |
+| 🔁 **Production plumbing** | HMAC-signed webhooks, Redis Streams consumer groups with idempotent claiming, ERP outbox with retries and idempotency keys, rate limiting, API-key roles, Prometheus `/metrics`, LLM spend cap. |
+| 📈 **Learns from outcomes** | Post-mortems compare actual recovery with the plan and update supplier reliability (EWMA), which feeds later guardrails. |
+| ⚡ **Runs with zero setup** | SQLite + in-memory bus + deterministic LLM fallbacks: no Docker, Postgres, Redis or API key needed to try it. |
+
+## 📐 Architecture
+
+```mermaid
+flowchart LR
+    SRC["Telemetry · ERP · carriers<br/>weather · news · MQTT"] -->|HMAC-signed webhooks| ING[FastAPI ingestion]
+    ING --> BUS[("Redis Streams<br/>or in-memory")]
+    BUS --> W[Agent worker]
+
+    subgraph G["LangGraph pipeline (checkpointed)"]
+        D[Detection<br/>rules + LLM triage] --> I[Impact<br/>stockout, exposure]
+        I --> MC[Monte Carlo<br/>10k runs]
+        MC --> S[Sourcing<br/>options + RAG + LLM choice]
+        S --> GR{Guardrails}
+        GR -->|safe| EX[Execution<br/>ERP write-back + outbox]
+        GR -->|wait| MON[Monitor]
+        GR -->|risky| ESC[Escalate + notify] --> HR[Human review<br/>interrupt]
+        HR -->|approve| EX
+        HR -->|reject| REJ[Rejected]
+    end
+
+    W --> D
+    EX --> PM[Post-mortem<br/>supplier scoring]
+    G -.SSE.-> UI[Next.js dashboard]
 ```
-Ingestion (FastAPI, signed webhooks) ──> Event bus (Redis Streams | in-memory) ──> Agent worker
-                                                                                     │
-  LangGraph:  detection ─> impact ─> monte-carlo ─> sourcing ─> guardrail ─┬─> execution (ERP write-back + outbox retries)
-                 │                                                          ├─> monitor
-                 └─> END (duplicate)                                        └─> escalate ─> human_review (interrupt)
-                                                                                              ├─> execution
-                                                                                              └─> reject
-  Background: post-mortems + supplier scoring · signal expiry · ERP outbox · weather/news/carrier polling · MQTT bridge
-```
 
-| Layer                    | Implementation                                                                                                             |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| Agent orchestration      | LangGraph `StateGraph`, durable checkpoints (`PostgresSaver` / `SqliteSaver`), `interrupt()` for HITL              |
-| LLM                      | DeepSeek (`deepseek-chat`) via `langchain-openai`, JSON-mode outputs validated by Pydantic, metered + daily budget cap |
-| API                      | FastAPI: API-key auth with roles, HMAC-signed webhooks, rate limiting, SSE live updates, Prometheus `/metrics`           |
-| Relational + time series | PostgreSQL + TimescaleDB hypertable for telemetry (SQLite for local dev), **Alembic** migrations                     |
-| Vector search (RAG)      | pgvector over supplier contracts/SLAs; pluggable embedding provider (offline hash or OpenAI-compatible)                    |
-| Queue / state            | Redis Streams consumer groups with idempotent event claiming (in-memory fallback)                                          |
-| UI                       | Next.js 15 + Tailwind CSS v4, sign-in, live updates over SSE                                                               |
+| Layer | Implementation |
+|---|---|
+| Agent orchestration | LangGraph `StateGraph`, durable checkpoints (`PostgresSaver` / `SqliteSaver`), `interrupt()` for HITL |
+| LLM | DeepSeek (`deepseek-chat`) via `langchain-openai`, JSON-mode outputs validated by Pydantic, metered + daily budget cap |
+| API | FastAPI: API-key auth with roles, HMAC-signed webhooks, rate limiting, SSE live updates, Prometheus `/metrics` |
+| Relational + time series | PostgreSQL + TimescaleDB hypertable for telemetry (SQLite for local dev), **Alembic** migrations |
+| Vector search (RAG) | pgvector over supplier contracts/SLAs; pluggable embedding provider (offline hash or OpenAI-compatible) |
+| Queue / state | Redis Streams consumer groups with idempotent event claiming (in-memory fallback) |
+| UI | Next.js 15 + Tailwind CSS v4, sign-in, live updates over SSE |
 
 ## The agents
 
@@ -43,6 +89,7 @@ Ingestion (FastAPI, signed webhooks) ──> Event bus (Redis Streams | in-memor
    Prices come from your supplier pricing API when `SUPPLIER_QUOTE_URL` is set (else a drift model).
 5. **Guardrails** (`guardrails.py`). Auto-execute only if cost ≤ `AUTO_APPROVE_LIMIT`, no VIP orders, severity not
    critical, supplier reliability ≥ 0.70 and LLM confidence ≥ 0.5. Otherwise planners are alerted and the graph pauses.
+   The policy is a pure function (`evaluate_guardrails`) that fails closed: a missing score escalates.
 6. **Execution** (`execution.py`, `services/erp.py`). Writes POs/expedites/transfers to the ERP with idempotency keys,
    exponential-backoff retries and a persistent outbox (see *ERP integration*).
 7. **Post-mortem & scoring** (`services/postmortem.py`). Compares actual recovery to plan and updates supplier
@@ -145,7 +192,7 @@ Add an `Idempotency-Key: <unique id>` header and replays of the same key return 
 ## Testing
 
 ```bash
-# Backend: 50+ tests (pipeline, auth/RBAC, signatures, idempotency, ERP retries, budgets, feeds, migrations, outages)
+# Backend: 89 tests (pipeline, guardrail rules, auth/RBAC, signatures, idempotency, ERP retries, budgets, feeds, migrations, outages)
 cd backend && .venv\Scripts\python -m pytest -q
 cd backend && .venv\Scripts\python -m ruff check app tests migrations
 
@@ -279,3 +326,11 @@ A test fails if models and migrations drift. Changing `EMBED_DIM` also needs a p
 - The rate limiter is per process and in-memory: with several API replicas also limit at your gateway.
 - Prices are simulated unless `SUPPLIER_QUOTE_URL` is configured. Hashed embeddings are the offline default.
 - The PostgreSQL/TimescaleDB path is covered by a CI job but was not exercised on the author's machine (no Docker locally).
+
+---
+
+<div align="center">
+
+Built by **[Ratneshwar Pandey](https://github.com/RatneshwarPandey12220865)** · [Portfolio](https://ratneshwarpandey12220865.github.io/) · [LinkedIn](https://www.linkedin.com/in/ratneshwar-pandey-a91bb5244)
+
+</div>
