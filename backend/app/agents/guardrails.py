@@ -14,26 +14,40 @@ from app.db import session_scope
 from app.services.notifications import notify
 
 
-def guardrail_node(state: AgentState) -> dict:
-    rec, imp = state["recommendation"], state["impact"]
-    opt = rec["option"]
-    reasons: list[str] = []
+def evaluate_guardrails(recommendation: dict, impact: dict, severity: str) -> tuple[str, list[str]]:
+    """Pure guardrail policy: (route, reasons). Every reason is something a planner must see.
+
+    Fails closed: a missing confidence or reliability score counts as too low rather than
+    letting an incomplete plan auto-execute.
+    """
+    opt = recommendation["option"]
     if opt["kind"] == "wait":
-        route = "monitor"
-    else:
-        if opt["total_cost"] > settings.auto_approve_limit:
-            reasons.append(f"Plan cost ${opt['total_cost']:,.0f} exceeds auto-approve limit "
-                           f"${settings.auto_approve_limit:,.0f}")
-        if imp.get("vip_affected"):
-            reasons.append("VIP customer orders affected")
-        if state["triage"]["severity"] == "critical":
-            reasons.append("Critical severity disruption")
-        if opt.get("reliability") is not None and opt["reliability"] < settings.min_auto_supplier_reliability:
-            reasons.append(f"Supplier reliability {opt['reliability']:.2f} below "
+        return "monitor", []
+    reasons: list[str] = []
+    if opt["total_cost"] > settings.auto_approve_limit:
+        reasons.append(f"Plan cost ${opt['total_cost']:,.0f} exceeds auto-approve limit "
+                       f"${settings.auto_approve_limit:,.0f}")
+    if impact.get("vip_affected"):
+        reasons.append("VIP customer orders affected")
+    if severity == "critical":
+        reasons.append("Critical severity disruption")
+    if "reliability" in opt:
+        reliability = opt["reliability"]
+        if reliability is None:
+            reasons.append("Supplier reliability is unknown")
+        elif reliability < settings.min_auto_supplier_reliability:
+            reasons.append(f"Supplier reliability {reliability:.2f} below "
                            f"{settings.min_auto_supplier_reliability:.2f}")
-        if rec.get("confidence", 1) < settings.min_auto_llm_confidence:
-            reasons.append(f"Agent confidence {rec['confidence']:.2f} is low")
-        route = "escalate" if reasons else "auto_execute"
+    confidence = recommendation.get("confidence", 1)
+    if confidence is None:
+        reasons.append("Agent confidence is missing")
+    elif confidence < settings.min_auto_llm_confidence:
+        reasons.append(f"Agent confidence {confidence:.2f} is low")
+    return ("escalate" if reasons else "auto_execute"), reasons
+
+
+def guardrail_node(state: AgentState) -> dict:
+    route, reasons = evaluate_guardrails(state["recommendation"], state["impact"], state["triage"]["severity"])
     guardrail = {"route": route, "reasons": reasons, "limit": settings.auto_approve_limit}
     with session_scope() as s:
         record(s, state["disruption_id"], "guardrail",
